@@ -1,0 +1,124 @@
+name: Build
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Test
+        run: dotnet test tests/VbaQ.Tests/VbaQ.Tests.csproj --configuration Release --nologo
+      - name: Package
+        shell: pwsh
+        run: ./scripts/Build-Release.ps1 -Version "0.1.0" -SkipTests
+      - name: Upload package
+        uses: actions/upload-artifact@v4
+        with:
+          name: VbaQ-windows-package
+          path: artifacts/VbaQ-*-win.zip
+          if-no-files-found: error
+      - name: COM smoke test
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Get-Item "artifacts/VbaQ-*-win.zip" | Select-Object -First 1
+          $package = Join-Path $env:RUNNER_TEMP "vbaq-com-smoke"
+          if (Test-Path $package) {
+              Remove-Item $package -Recurse -Force
+          }
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $package
+          & (Join-Path $package "Install-VbaQ.ps1") -Architecture x64
+          try {
+              & powershell.exe -NoLogo -NoProfile -NonInteractive -Command {
+                  $ErrorActionPreference = "Stop"
+                  $client = $null
+                  try {
+                      $client = New-Object -ComObject "VbaQ.Connection"
+                      if ([string]::IsNullOrWhiteSpace([string]$client.Version)) {
+                          throw "VbaQ.Connection did not expose its Version property."
+                      }
+                      if ($client.IsConnected) {
+                          throw "A new VbaQ.Connection must start disconnected."
+                      }
+                  }
+                  finally {
+                      if ($null -ne $client) {
+                          $client.Close()
+                          [Runtime.InteropServices.Marshal]::FinalReleaseComObject($client) | Out-Null
+                      }
+                  }
+              }
+              if ($LASTEXITCODE -ne 0) {
+                  throw "The COM smoke-test child process failed."
+              }
+          }
+          finally {
+              & (Join-Path $package "Uninstall-VbaQ.ps1")
+          }
+      - name: Installer directory regression tests
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $archive = Get-Item "artifacts/VbaQ-*-win.zip" | Select-Object -First 1
+          $package = Join-Path $env:RUNNER_TEMP "vbaq-installer-package"
+          $direct = Join-Path $env:RUNNER_TEMP "vbaq-installer-direct"
+          $existing = Join-Path $env:RUNNER_TEMP "vbaq-installer-existing"
+          foreach ($directory in @($package, $direct, $existing)) {
+              if (Test-Path -LiteralPath $directory) {
+                  Remove-Item -LiteralPath $directory -Recurse -Force
+              }
+              New-Item -ItemType Directory -Path $directory | Out-Null
+          }
+          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $package
+          Copy-Item -Path (Join-Path $package "*") -Destination $direct -Recurse -Force
+
+          function Test-InstallationDirectory($source, $target) {
+              $sentinel = Join-Path $target "unrelated.txt"
+              Set-Content -LiteralPath $sentinel -Value "keep this file"
+              try {
+                  & (Join-Path $source "Install-VbaQ.ps1") -Architecture x64 -InstallDirectory $target
+                  if (-not (Test-Path -LiteralPath (Join-Path $target "VbaQ.install"))) {
+                      throw "Installation did not create its marker in '$target'."
+                  }
+                  & (Join-Path $target "Uninstall-VbaQ.ps1") -InstallDirectory $target
+                  if (-not (Test-Path -LiteralPath $sentinel)) {
+                      throw "Uninstall removed an unrelated file from '$target'."
+                  }
+                  if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne "keep this file") {
+                      throw "Uninstall changed an unrelated file in '$target'."
+                  }
+                  if (Test-Path -LiteralPath (Join-Path $target "VbaQ.dll")) {
+                      throw "Uninstall left VbaQ.dll in '$target'."
+                  }
+              }
+              finally {
+                  if ((Test-Path -LiteralPath (Join-Path $target "VbaQ.install")) -and
+                      (Test-Path -LiteralPath (Join-Path $target "VbaQ.dll"))) {
+                      & (Join-Path $target "Uninstall-VbaQ.ps1") -InstallDirectory $target
+                  }
+              }
+          }
+
+          try {
+              Test-InstallationDirectory $package $existing
+              Test-InstallationDirectory $direct $direct
+          }
+          finally {
+              foreach ($directory in @($package, $direct, $existing)) {
+                  if (Test-Path -LiteralPath $directory) {
+                      Remove-Item -LiteralPath $directory -Recurse -Force
+                  }
+              }
+          }
