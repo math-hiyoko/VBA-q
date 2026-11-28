@@ -7,12 +7,7 @@ namespace VbaQ
     {
         public static object ToComValue(object value)
         {
-            if (value == null || value == DBNull.Value)
-            {
-                return null;
-            }
-
-            if (c.qn(value))
+            if (value == null || value == DBNull.Value || c.qn(value))
             {
                 return null;
             }

@@ -21,48 +21,55 @@ VBA では `CreateObject("VbaQ.Connection")` として利用できます。
 
 ## 動作要件
 
-利用側:
+### 利用環境
 
-- Windows版のExcelまたは別のVBAホスト
-- .NET Framework 4.8
+- Windows版Excelの32ビット版または64ビット版。ほかのWindows版VBAホストでも利用できます
+- .NET Framework 4.8以降の4.xランタイム
+- Windows PowerShell 5.1
 - ネットワークから到達可能なkdb+プロセス
 
-開発側:
+### ソースから配布ZIPを作る環境
 
 - Windows
-- .NET 8 SDK
-- .NET Framework 4.8 developer tools（`RegAsm.exe` を使用）
+- .NET 8 SDK（8.0.400以降の8.0系）
+- .NET Framework 4.8または4.8.1のDeveloper Pack（型ライブラリの生成に `TlbExp.exe` を使用）
 
-Officeの32bit/64bit判定はインストール時に自動実行します。
-macOS版ExcelはCOMを利用できないため、対象外です。
+## セットアップ
 
-## インストール
+管理者権限は不要です。COM登録は現在のWindowsユーザーの
+`HKEY_CURRENT_USER\Software\Classes` に保存されます。
 
-1. GitHubのReleasesから `VbaQ-<version>-win.zip` をダウンロードします。
-2. ZIPを任意のフォルダーへ展開します。
-3. Excelを終了します。
-4. PowerShellを「管理者として実行」して展開先へ移動し、次を実行します。
-
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\Install-VbaQ.ps1
-```
-
-Officeのbit数が自動判定できない場合は、32bit/64bitの両方が登録されます。
-明示的に指定する場合は以下を使用します。
+1. [GitHub Releases](https://github.com/math-hiyoko/VBA-q/releases) のAssetsから `VbaQ-<version>-win.zip` をダウンロードします。配布ZIPがない場合は[ソースからビルド](#ソースからビルド)できます。
+2. ZIPの入手元を確認し、Windowsの「プロパティ」に「許可する」または「ブロックの解除」が表示される場合は、展開前に適用します。
+3. ZIPをユーザーが管理できるローカルフォルダー（例 `%LOCALAPPDATA%\VbaQ`）に展開し、Excelを終了します。
+4. Excelを使うWindowsユーザーで通常権限のWindows PowerShellを開き、展開先で次を実行します。
 
 ```powershell
-.\Install-VbaQ.ps1 -Architecture x86
-.\Install-VbaQ.ps1 -Architecture x64
-.\Install-VbaQ.ps1 -Architecture Both
+Set-ExecutionPolicy -Scope Process RemoteSigned
+.\Register-VbaQ.ps1
 ```
 
-既定の登録先は `C:\Program Files\VbaQ` です。
-登録後、Excelを開き直してください。
+`-Scope Process` の設定は開いているPowerShellセッションにだけ適用されます。
+組織のグループポリシーが設定されている場合は、そのポリシーが優先されます。
 
-遅延バインディングで使う場合は参照設定不要です。
+既定では64ビットWindowsで32ビット版・64ビット版の両方、32ビットWindowsで
+32ビット版を登録します。登録対象を絞る場合は、Excelのビット数に合わせて指定できます。
+
+```powershell
+.\Register-VbaQ.ps1 -Architecture x86
+.\Register-VbaQ.ps1 -Architecture x64
+```
+
+登録後は同じユーザーでExcelを通常権限で開き直してください。
+遅延バインディングの `CreateObject("VbaQ.Connection")` は参照設定不要です。
+VBEのイミディエイトウィンドウで `? CreateObject("VbaQ.Connection").Version` を
+実行すると、kdb+に接続する前にCOM登録を確認できます。
 早期バインディングでは、VBEの「ツール」→「参照設定」→「参照」から
-`C:\Program Files\VbaQ\VbaQ.tlb` を選択します。
+32ビット版Excelなら `VbaQ.x86.tlb`、64ビット版Excelなら `VbaQ.x64.tlb` を選択します。
+
+登録先は展開したDLLと型ライブラリのパスです。更新やフォルダー移動の際は
+Excelを終了し、新しい展開先で登録をやり直してください。早期バインディングの
+既存ブックで参照が見つからない場合は、新しい展開先の型ライブラリを選び直します。
 
 ## 最短のVBA例
 
@@ -118,7 +125,7 @@ qへVBA値を渡す場合、1～3引数は専用メソッドを利用できま�
 result = qClient.Execute2("{[x;y] x+y}", 20, 22)
 ```
 
-任意個数の引数は1次元VBA配列で渡します。
+引数をまとめて渡す場合は1次元VBA配列を使います。
 
 ```vba
 result = qClient.ExecuteWithArgs( _
@@ -160,7 +167,7 @@ qClient.Open "127.0.0.1", 5001
 | `Execute1(expression, arg1)` | 引数1個のq関数を実行 |
 | `Execute2(expression, arg1, arg2)` | 引数2個のq関数を実行 |
 | `Execute3(expression, arg1, arg2, arg3)` | 引数3個のq関数を実行 |
-| `ExecuteWithArgs(expression, arguments)` | 任意個数の引数を1次元配列で実行 |
+| `ExecuteWithArgs(expression, arguments)` | q関数の引数を1次元配列で渡して実行 |
 | `IsConnected` | 接続オブジェクトが存在する場合にTrue |
 | `Host`, `Port` | 最後に接続した宛先 |
 | `Version` | `VbaQ.dll` のバージョン |
@@ -203,40 +210,46 @@ q式は接続先kdb+上のコードとして実行されます。`qClient.Execut
 また、本ラッパーは資格情報を保存しません。VBAソースやブック内へ平文パスワード
 を埋め込まない運用を推奨します。
 
-## アンインストール
+## COM登録の解除
 
-Excelを終了し、管理者PowerShellで実行します。
+Excelを終了し、VbaQの展開フォルダーで通常権限のPowerShellから実行します。
 
 ```powershell
-.\Uninstall-VbaQ.ps1
+Set-ExecutionPolicy -Scope Process RemoteSigned
+.\Unregister-VbaQ.ps1
 ```
 
-COM登録を32bit/64bitの両方から解除した後、VbaQのインストールファイルを削除します。
-フォルダー内に他のファイルが残っている場合、フォルダーとそのファイルは保持されます。
+既定では現在のユーザーの登録をすべて解除します。解除後は必要に応じて展開フォルダーを
+削除できます。旧版の `Install-VbaQ.ps1` で行ったマシン全体の登録は、旧版に
+付属する `Uninstall-VbaQ.ps1` を管理者が実行して解除します。
 
 ## ソースからビルド
 
-Windowsでリポジトリ直下から次を実行します。
+ビルド環境の要件を満たすWindowsで、リポジトリ直下から次を実行します。
 
 ```powershell
-dotnet test VbaQ.sln --configuration Release
+Set-ExecutionPolicy -Scope Process RemoteSigned
 .\scripts\Build-Release.ps1 -Version 0.1.0
 ```
 
-`artifacts\VbaQ-0.1.0-win.zip` が生成されます。
+単体テストを実行し、`artifacts\VbaQ-0.1.0-win.zip` を生成します。配布ZIPの作成に
+COM登録や管理者権限は不要です。
 
 GitHubで `v0.1.0` のような `v` + `x.y.z` 形式のReleaseを作成すると、
 [`.github/workflows/release.yml`](.github/workflows/release.yml) が同じZIPを
 Release assetとして追加します。通常のpush / pull requestでは
 [`.github/workflows/build.yml`](.github/workflows/build.yml) がテスト、
-net48ビルド、TLB生成、配布ZIP作成を検証します。
+net48ビルド、型ライブラリ生成、配布ZIP作成を行います。Windowsの標準ユーザーで、
+32ビット・64ビット両方のCOM登録、`VbaQ.Connection` の起動、型ライブラリの
+読み込み、登録解除を検証します。
 
 ## トラブルシューティング
 
-- `ActiveX component can't create object` / `80040154`
-  - Excelを再起動する
-  - Excelのbit数と一致する `-Architecture` で再インストールする
-  - 管理者PowerShellでインストールしたか確認する
+- `ActiveX component can't create object`（VBAエラー429）や `0x80040154`
+  - COM登録したWindowsユーザーでExcelを通常権限で開き直す
+  - `-Architecture` を省略するかExcelのビット数を指定して、現在の展開先で `Register-VbaQ.ps1` を再実行する
+- スクリプトの実行やファイルの読み込みがブロックされる
+  - 入手元を確認したうえで、ZIPのブロックを解除してから展開し直す
 - `Could not load file or assembly ... kx`
   - `VbaQ.dll` と同じフォルダーに `kx.dll` があるか確認する
 - 接続できない

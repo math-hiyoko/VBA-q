@@ -248,14 +248,7 @@ namespace VbaQ
                 {
                     return ComValueConverter.ToComValue(transport.Execute(expression, arguments));
                 }
-                catch (IOException)
-                {
-                    var failedTransport = transport;
-                    transport = null;
-                    DisposeAfterFailure(failedTransport);
-                    throw;
-                }
-                catch (ObjectDisposedException)
+                catch (Exception error) when (error is IOException || error is ObjectDisposedException)
                 {
                     var failedTransport = transport;
                     transport = null;

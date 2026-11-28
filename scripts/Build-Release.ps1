@@ -8,11 +8,51 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Find-TypeLibraryExporter {
+    $command = Get-Command TlbExp.exe -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $command) {
+        return $command.Path
+    }
+
+    $registry = [Microsoft.Win32.RegistryKey]::OpenBaseKey(
+        [Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry32
+    )
+    try {
+        foreach ($sdkVersion in @("4.8", "4.8.1")) {
+            $key = $registry.OpenSubKey(
+                "SOFTWARE\Microsoft\Microsoft SDKs\NETFXSDK\$sdkVersion\WinSDK-NetFx40Tools-x86"
+            )
+            if ($null -eq $key) {
+                continue
+            }
+            try {
+                $folder = $key.GetValue("InstallationFolder")
+                if ($folder) {
+                    $path = Join-Path $folder "TlbExp.exe"
+                    if (Test-Path -LiteralPath $path -PathType Leaf) {
+                        return $path
+                    }
+                }
+            }
+            finally {
+                $key.Dispose()
+            }
+        }
+    }
+    finally {
+        $registry.Dispose()
+    }
+
+    throw "TlbExp.exe was not found. Install the .NET Framework 4.8 Developer Pack or add TlbExp.exe to PATH."
+}
+
 $repositoryRoot = Split-Path $PSScriptRoot -Parent
-$Version = $Version.TrimStart("v")
+$Version = $Version -replace '^v', ''
 if ($Version -notmatch "^\d+\.\d+\.\d+$") {
     throw "Version must use the form x.y.z."
 }
+$tlbExp = Find-TypeLibraryExporter
 
 Push-Location $repositoryRoot
 try {
@@ -46,69 +86,36 @@ finally {
 }
 
 $buildDirectory = Join-Path $repositoryRoot "src\VbaQ\bin\Release\net48"
-$assemblyPath = Join-Path $buildDirectory "VbaQ.dll"
-if (-not (Test-Path -LiteralPath $assemblyPath)) {
-    throw "The net48 build did not create '$assemblyPath'."
-}
+$output = New-Item -ItemType Directory -Path $OutputDirectory -Force
+$stagingDirectory = Join-Path $output.FullName ("VbaQ-" + [Guid]::NewGuid().ToString("N"))
+$zipPath = Join-Path $output.FullName "VbaQ-$Version-win.zip"
 
-$regAsm = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\RegAsm.exe"
-if (-not (Test-Path -LiteralPath $regAsm)) {
-    $regAsm = Join-Path $env:WINDIR "Microsoft.NET\Framework\v4.0.30319\RegAsm.exe"
-}
-if (-not (Test-Path -LiteralPath $regAsm)) {
-    throw "RegAsm.exe was not found. Run this script on Windows with .NET Framework 4.8."
-}
-
-$stagingDirectory = Join-Path $OutputDirectory "_staging\VbaQ-$Version"
-$registrationFile = Join-Path $buildDirectory "VbaQ.generated.reg"
-$typeLibraryPath = Join-Path $buildDirectory "VbaQ.tlb"
-if (Test-Path -LiteralPath $stagingDirectory) {
-    Remove-Item -LiteralPath $stagingDirectory -Recurse -Force
-}
-New-Item -ItemType Directory -Path $stagingDirectory -Force | Out-Null
-
-& $regAsm $assemblyPath `
-    /nologo `
-    /codebase `
-    "/tlb:$typeLibraryPath" `
-    "/regfile:$registrationFile"
-if ($LASTEXITCODE -ne 0) {
-    throw "RegAsm failed with exit code $LASTEXITCODE while exporting VbaQ.tlb."
-}
-
-if (-not (Test-Path -LiteralPath $typeLibraryPath)) {
-    throw "RegAsm did not generate VbaQ.tlb."
-}
-
-$filesToCopy = @(
-    "VbaQ.dll",
-    "VbaQ.pdb",
-    "VbaQ.xml",
-    "VbaQ.tlb",
-    "kx.dll"
-)
-foreach ($file in $filesToCopy) {
-    $source = Join-Path $buildDirectory $file
-    if (-not (Test-Path -LiteralPath $source)) {
-        throw "Required build output '$file' was not found."
+New-Item -ItemType Directory -Path $stagingDirectory | Out-Null
+try {
+    foreach ($file in @("VbaQ.dll", "kx.dll")) {
+        Copy-Item -LiteralPath (Join-Path $buildDirectory $file) -Destination $stagingDirectory
     }
-    Copy-Item -LiteralPath $source -Destination $stagingDirectory -Force
+
+    $assemblyPath = Join-Path $stagingDirectory "VbaQ.dll"
+    foreach ($target in @(@{ Architecture = "x86"; Flag = "/win32" }, @{ Architecture = "x64"; Flag = "/win64" })) {
+        $typeLibraryPath = Join-Path $stagingDirectory "VbaQ.$($target.Architecture).tlb"
+        & $tlbExp $assemblyPath /nologo "/out:$typeLibraryPath" $target.Flag
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $typeLibraryPath -PathType Leaf)) {
+            throw "TlbExp failed to generate '$typeLibraryPath' (exit code $LASTEXITCODE)."
+        }
+    }
+
+    foreach ($file in @("Register-VbaQ.ps1", "Unregister-VbaQ.ps1")) {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $stagingDirectory
+    }
+    foreach ($file in @("README.md", "LICENSE", "THIRD-PARTY-NOTICES.md", "licenses", "examples")) {
+        Copy-Item -LiteralPath (Join-Path $repositoryRoot $file) -Destination $stagingDirectory -Recurse
+    }
+    $contents = Get-ChildItem -LiteralPath $stagingDirectory
+    Compress-Archive -LiteralPath $contents.FullName -DestinationPath $zipPath -Force
 }
-
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "Install-VbaQ.ps1") -Destination $stagingDirectory -Force
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot "Uninstall-VbaQ.ps1") -Destination $stagingDirectory -Force
-Copy-Item -LiteralPath (Join-Path $repositoryRoot "README.md") -Destination $stagingDirectory -Force
-Copy-Item -LiteralPath (Join-Path $repositoryRoot "LICENSE") -Destination $stagingDirectory -Force
-Copy-Item -LiteralPath (Join-Path $repositoryRoot "THIRD-PARTY-NOTICES.md") -Destination $stagingDirectory -Force
-Copy-Item -LiteralPath (Join-Path $repositoryRoot "licenses") -Destination $stagingDirectory -Recurse -Force
-$exampleDirectory = Join-Path $stagingDirectory "examples"
-New-Item -ItemType Directory -Path $exampleDirectory -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $repositoryRoot "examples\VbaQDemo.bas") -Destination $exampleDirectory -Force
-
-$zipPath = Join-Path $OutputDirectory "VbaQ-$Version-win.zip"
-Compress-Archive -Path (Join-Path $stagingDirectory "*") -DestinationPath $zipPath -Force
-if (Test-Path -LiteralPath $registrationFile) {
-    Remove-Item -LiteralPath $registrationFile -Force
+finally {
+    Remove-Item -LiteralPath $stagingDirectory -Recurse -Force
 }
 
 Write-Host "Created '$zipPath'."

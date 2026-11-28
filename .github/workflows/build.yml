@@ -18,107 +18,138 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 8.0.x
-      - name: Test
-        run: dotnet test tests/VbaQ.Tests/VbaQ.Tests.csproj --configuration Release --nologo
-      - name: Package
+      - name: Test and package
         shell: pwsh
-        run: ./scripts/Build-Release.ps1 -Version "0.1.0" -SkipTests
+        run: ./scripts/Build-Release.ps1 -Version "0.1.0"
+      - name: COM smoke test as a standard Windows user
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $id = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+          $package = Join-Path $env:PUBLIC "VbaQ smoke test $id"
+          $archive = Get-Item "artifacts/VbaQ-*-win.zip"
+          $password = ConvertTo-SecureString "$([Guid]::NewGuid())aA1!" -AsPlainText -Force
+          $account = New-LocalUser -Name "vbaq-$id" -Password $password
+          try {
+              $usersGroup = "S-1-5-32-545"
+              if ($account.SID -notin (Get-LocalGroupMember -SID $usersGroup).SID) {
+                  Add-LocalGroupMember -SID $usersGroup -Member $account
+              }
+              $credential = [pscredential]::new("$env:COMPUTERNAME\$($account.Name)", $password)
+
+              Expand-Archive -LiteralPath $archive.FullName -DestinationPath $package
+              $testScript = Join-Path $package "Smoke-Test.ps1"
+              $smokeTest = {
+                  param([string]$Architecture)
+
+                  $ErrorActionPreference = "Stop"
+                  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+                  $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+                  if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+                      throw "The smoke test must run under a standard Windows user."
+                  }
+                  if ([Environment]::Is64BitProcess -ne ($Architecture -eq "x64")) {
+                      throw "The smoke test launched the wrong PowerShell architecture."
+                  }
+
+                  $classPath = "Software\Classes\CLSID\{4CADA74B-5929-40B6-9451-376689BCBB1E}"
+                  $interfacePath = "Software\Classes\Interface\{2E6E9AAA-835A-4AF4-BE07-A32AC31AB26E}"
+                  $progIdPath = "Software\Classes\VbaQ.Connection"
+                  $typeLibId = [Guid]"1E04C8BF-A5DD-416D-A868-8F96E059BB49"
+                  $typeLibPath = "Software\Classes\TypeLib\{$typeLibId}"
+                  $register = Join-Path $PSScriptRoot "Register-VbaQ.ps1"
+                  $unregister = Join-Path $PSScriptRoot "Unregister-VbaQ.ps1"
+
+                  $keys = @($classPath, $interfacePath, $progIdPath, $typeLibPath)
+                  foreach ($key in $keys) {
+                      if (Test-Path -LiteralPath "HKLM:\$key") {
+                          throw "Building the ZIP wrote a machine-wide COM entry under '$key'."
+                      }
+                  }
+
+                  $client = $null
+                  try {
+                      & $register -WhatIf
+                      if (Test-Path -LiteralPath "HKCU:\$classPath") {
+                          throw "WhatIf created a registration."
+                      }
+                      & $register
+                      $inproc = Get-ItemProperty -LiteralPath "HKCU:\$classPath\InprocServer32"
+                      if (([Uri]$inproc.CodeBase).LocalPath -ne (Join-Path $PSScriptRoot "VbaQ.dll")) {
+                          throw "COM registration does not point to the extracted VbaQ.dll."
+                      }
+                      $client = New-Object -ComObject "VbaQ.Connection"
+                      if ([string]::IsNullOrWhiteSpace([string]$client.Version) -or $client.IsConnected) {
+                          throw "VbaQ.Connection returned unexpected initial properties."
+                      }
+                      $client.Close()
+                      [Runtime.InteropServices.Marshal]::FinalReleaseComObject($client) | Out-Null
+                      $client = $null
+
+                      Add-Type -TypeDefinition @'
+          using System;
+          using System.Runtime.InteropServices;
+          public static class TypeLibrary
+          {
+              [DllImport("oleaut32.dll")]
+              public static extern int LoadRegTypeLib(
+                  ref Guid id, ushort major, ushort minor, int lcid, out IntPtr library);
+          }
+          '@
+                      $library = [IntPtr]::Zero
+                      $result = [TypeLibrary]::LoadRegTypeLib([ref]$typeLibId, 0, 1, 0, [ref]$library)
+                      [Runtime.InteropServices.Marshal]::ThrowExceptionForHR($result)
+                      [Runtime.InteropServices.Marshal]::Release($library) | Out-Null
+                      & $unregister -Architecture $Architecture
+                      if ((Test-Path -LiteralPath "HKCU:\$classPath") -or
+                          -not (Test-Path -LiteralPath "HKCU:\$progIdPath")) {
+                          throw "Unregistering one architecture did not preserve the other registration."
+                      }
+                  }
+                  finally {
+                      if ($null -ne $client) {
+                          [Runtime.InteropServices.Marshal]::FinalReleaseComObject($client) | Out-Null
+                      }
+                      & $unregister
+                  }
+
+                  foreach ($key in $keys) {
+                      if (Test-Path -LiteralPath "HKCU:\$key") {
+                          throw "Unregistration left a COM entry under '$key'."
+                      }
+                  }
+                  if (-not (Test-Path -LiteralPath (Join-Path $PSScriptRoot "VbaQ.dll"))) {
+                      throw "Unregistration removed the extracted files."
+                  }
+              }
+              Set-Content -LiteralPath $testScript -Value $smokeTest.ToString()
+
+              foreach ($architecture in @("x86", "x64")) {
+                  $systemDirectory = if ($architecture -eq "x86") { "SysWOW64" } else { "System32" }
+                  $powershell = Join-Path $env:WINDIR "$systemDirectory\WindowsPowerShell\v1.0\powershell.exe"
+                  $output = Join-Path $package "$architecture.stdout.log"
+                  $errors = Join-Path $package "$architecture.stderr.log"
+                  $process = Start-Process -FilePath $powershell -Credential $credential -LoadUserProfile `
+                      -WorkingDirectory $package -Wait -PassThru -RedirectStandardOutput $output `
+                      -RedirectStandardError $errors -ArgumentList @(
+                          '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'RemoteSigned',
+                          '-File', ('"{0}"' -f $testScript), '-Architecture', $architecture
+                      )
+                  Get-Content -LiteralPath $output, $errors
+                  if ($process.ExitCode -ne 0) {
+                      throw "$architecture standard-user COM smoke test failed with exit code $($process.ExitCode)."
+                  }
+              }
+          }
+          finally {
+              Remove-LocalUser -InputObject $account
+              if (Test-Path -LiteralPath $package) {
+                  Remove-Item -LiteralPath $package -Recurse -Force
+              }
+          }
       - name: Upload package
         uses: actions/upload-artifact@v4
         with:
           name: VbaQ-windows-package
           path: artifacts/VbaQ-*-win.zip
           if-no-files-found: error
-      - name: COM smoke test
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $archive = Get-Item "artifacts/VbaQ-*-win.zip" | Select-Object -First 1
-          $package = Join-Path $env:RUNNER_TEMP "vbaq-com-smoke"
-          if (Test-Path $package) {
-              Remove-Item $package -Recurse -Force
-          }
-          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $package
-          & (Join-Path $package "Install-VbaQ.ps1") -Architecture x64
-          try {
-              & powershell.exe -NoLogo -NoProfile -NonInteractive -Command {
-                  $ErrorActionPreference = "Stop"
-                  $client = $null
-                  try {
-                      $client = New-Object -ComObject "VbaQ.Connection"
-                      if ([string]::IsNullOrWhiteSpace([string]$client.Version)) {
-                          throw "VbaQ.Connection did not expose its Version property."
-                      }
-                      if ($client.IsConnected) {
-                          throw "A new VbaQ.Connection must start disconnected."
-                      }
-                  }
-                  finally {
-                      if ($null -ne $client) {
-                          $client.Close()
-                          [Runtime.InteropServices.Marshal]::FinalReleaseComObject($client) | Out-Null
-                      }
-                  }
-              }
-              if ($LASTEXITCODE -ne 0) {
-                  throw "The COM smoke-test child process failed."
-              }
-          }
-          finally {
-              & (Join-Path $package "Uninstall-VbaQ.ps1")
-          }
-      - name: Installer directory regression tests
-        shell: powershell
-        run: |
-          $ErrorActionPreference = "Stop"
-          $archive = Get-Item "artifacts/VbaQ-*-win.zip" | Select-Object -First 1
-          $package = Join-Path $env:RUNNER_TEMP "vbaq-installer-package"
-          $direct = Join-Path $env:RUNNER_TEMP "vbaq-installer-direct"
-          $existing = Join-Path $env:RUNNER_TEMP "vbaq-installer-existing"
-          foreach ($directory in @($package, $direct, $existing)) {
-              if (Test-Path -LiteralPath $directory) {
-                  Remove-Item -LiteralPath $directory -Recurse -Force
-              }
-              New-Item -ItemType Directory -Path $directory | Out-Null
-          }
-          Expand-Archive -LiteralPath $archive.FullName -DestinationPath $package
-          Copy-Item -Path (Join-Path $package "*") -Destination $direct -Recurse -Force
-
-          function Test-InstallationDirectory($source, $target) {
-              $sentinel = Join-Path $target "unrelated.txt"
-              Set-Content -LiteralPath $sentinel -Value "keep this file"
-              try {
-                  & (Join-Path $source "Install-VbaQ.ps1") -Architecture x64 -InstallDirectory $target
-                  if (-not (Test-Path -LiteralPath (Join-Path $target "VbaQ.install"))) {
-                      throw "Installation did not create its marker in '$target'."
-                  }
-                  & (Join-Path $target "Uninstall-VbaQ.ps1") -InstallDirectory $target
-                  if (-not (Test-Path -LiteralPath $sentinel)) {
-                      throw "Uninstall removed an unrelated file from '$target'."
-                  }
-                  if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne "keep this file") {
-                      throw "Uninstall changed an unrelated file in '$target'."
-                  }
-                  if (Test-Path -LiteralPath (Join-Path $target "VbaQ.dll")) {
-                      throw "Uninstall left VbaQ.dll in '$target'."
-                  }
-              }
-              finally {
-                  if ((Test-Path -LiteralPath (Join-Path $target "VbaQ.install")) -and
-                      (Test-Path -LiteralPath (Join-Path $target "VbaQ.dll"))) {
-                      & (Join-Path $target "Uninstall-VbaQ.ps1") -InstallDirectory $target
-                  }
-              }
-          }
-
-          try {
-              Test-InstallationDirectory $package $existing
-              Test-InstallationDirectory $direct $direct
-          }
-          finally {
-              foreach ($directory in @($package, $direct, $existing)) {
-                  if (Test-Path -LiteralPath $directory) {
-                      Remove-Item -LiteralPath $directory -Recurse -Force
-                  }
-              }
-          }
