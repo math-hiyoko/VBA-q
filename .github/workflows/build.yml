@@ -74,11 +74,32 @@ jobs:
                           throw "WhatIf created a registration."
                       }
                       & $register
+                      $assemblyPath = Join-Path $PSScriptRoot "VbaQ.dll"
+                      $assemblyName = [Reflection.AssemblyName]::GetAssemblyName($assemblyPath)
                       $inproc = Get-ItemProperty -LiteralPath "HKCU:\$classPath\InprocServer32"
-                      if (([Uri]$inproc.CodeBase).LocalPath -ne (Join-Path $PSScriptRoot "VbaQ.dll")) {
-                          throw "COM registration does not point to the extracted VbaQ.dll."
+                      $versionRegistration = Get-ItemProperty -LiteralPath "HKCU:\$classPath\InprocServer32\$($assemblyName.Version)"
+                      if ($inproc.CodeBase -cne $assemblyName.CodeBase -or
+                          $versionRegistration.CodeBase -cne $assemblyName.CodeBase -or
+                          ([Uri]$inproc.CodeBase).LocalPath -ne $assemblyPath) {
+                          throw "Unexpected CLR CodeBase. Assembly: '$($assemblyName.CodeBase)'. Registry: '$($inproc.CodeBase)', '$($versionRegistration.CodeBase)'."
                       }
-                      $client = New-Object -ComObject "VbaQ.Connection"
+                      try {
+                          $client = New-Object -ComObject "VbaQ.Connection"
+                      }
+                      catch {
+                          Write-Warning "${Architecture} COM activation failed with CodeBase '$($inproc.CodeBase)'."
+                          # Probe only on failure so a preloaded assembly cannot mask a broken registration.
+                          try {
+                              $assembly = [Reflection.Assembly]::LoadFrom($assemblyPath)
+                              $type = $assembly.GetType("VbaQ.Connection", $true)
+                              [Activator]::CreateInstance($type).Close()
+                              Write-Warning "Loading VbaQ.dll and constructing Connection directly succeeded."
+                          }
+                          catch {
+                              Write-Warning "Direct assembly probe failed: $($_.Exception.ToString())"
+                          }
+                          throw
+                      }
                       if ([string]::IsNullOrWhiteSpace([string]$client.Version) -or $client.IsConnected) {
                           throw "VbaQ.Connection returned unexpected initial properties."
                       }
@@ -124,6 +145,7 @@ jobs:
               }
               Set-Content -LiteralPath $testScript -Value $smokeTest.ToString()
 
+              $failedArchitectures = @()
               foreach ($architecture in @("x86", "x64")) {
                   $systemDirectory = if ($architecture -eq "x86") { "SysWOW64" } else { "System32" }
                   $powershell = Join-Path $env:WINDIR "$systemDirectory\WindowsPowerShell\v1.0\powershell.exe"
@@ -137,8 +159,11 @@ jobs:
                       )
                   Get-Content -LiteralPath $output, $errors
                   if ($process.ExitCode -ne 0) {
-                      throw "$architecture standard-user COM smoke test failed with exit code $($process.ExitCode)."
+                      $failedArchitectures += "$architecture (exit $($process.ExitCode))"
                   }
+              }
+              if ($failedArchitectures.Count -ne 0) {
+                  throw "Standard-user COM smoke test failed for $($failedArchitectures -join ', ')."
               }
           }
           finally {

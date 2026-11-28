@@ -67,11 +67,18 @@ if (-not $Unregister) {
     if ($assemblyName.Name -ne "VbaQ") {
         throw "'$assemblyPath' is not a VbaQ assembly."
     }
+
+    # Use the runtime's CodeBase format, as RegAsm does for paths containing spaces.
+    $codeBase = $assemblyName.CodeBase
+    if ([string]::IsNullOrEmpty($codeBase)) {
+        $codeBase = ([Uri]$assemblyPath).ToString()
+    }
+
     $assemblyValues = @{
         Assembly = $assemblyName.FullName
         Class = $progId
         RuntimeVersion = "v4.0.30319"
-        CodeBase = ([Uri]$assemblyPath).AbsoluteUri
+        CodeBase = $codeBase
     }
 }
 
@@ -116,6 +123,8 @@ try {
             Set-ComRegistryValues $registry $classPath @{ "" = $progId }
             Set-ComRegistryValues $registry "$classPath\ProgId" @{ "" = $progId }
             Set-ComRegistryValues $registry "$classPath\TypeLib" @{ "" = $typeLibraryId }
+            # Include the managed component category emitted by RegAsm.
+            Set-ComRegistryValues $registry "$classPath\Implemented Categories\{62C8FE65-4EBB-45E7-B440-6E39B2CDBF29}" @{}
             $serverPath = "$classPath\InprocServer32"
             Set-ComRegistryValues $registry "$serverPath\$($assemblyName.Version)" $assemblyValues
             Set-ComRegistryValues $registry $serverPath ($assemblyValues + @{ "" = "mscoree.dll"; ThreadingModel = "Both" })
