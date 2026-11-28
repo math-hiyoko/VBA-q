@@ -67,8 +67,10 @@ jobs:
                       }
                   }
 
-                  $client = $null
                   try {
+                      if (Test-Path -LiteralPath "HKCU:\$classPath") {
+                          throw "The $Architecture smoke test started with a leftover COM registration."
+                      }
                       & $register -WhatIf
                       if (Test-Path -LiteralPath "HKCU:\$classPath") {
                           throw "WhatIf created a registration."
@@ -104,8 +106,8 @@ jobs:
                           throw "VbaQ.Connection returned unexpected initial properties."
                       }
                       $client.Close()
-                      [Runtime.InteropServices.Marshal]::FinalReleaseComObject($client) | Out-Null
                       $client = $null
+                      Write-Host "$Architecture COM activation and initial properties verified."
 
                       Add-Type -TypeDefinition @'
           using System;
@@ -128,9 +130,6 @@ jobs:
                       }
                   }
                   finally {
-                      if ($null -ne $client) {
-                          [Runtime.InteropServices.Marshal]::FinalReleaseComObject($client) | Out-Null
-                      }
                       & $unregister
                   }
 
