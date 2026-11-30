@@ -39,7 +39,7 @@ VBA では `CreateObject("VbaQ.Connection")` として利用できます。
 管理者権限は不要です。COM登録は現在のWindowsユーザーの
 `HKEY_CURRENT_USER\Software\Classes` に保存されます。
 
-1. [GitHub Releases](https://github.com/math-hiyoko/VBA-q/releases) のAssetsから `VbaQ-<version>-win.zip` をダウンロードします。配布ZIPがない場合は[ソースからビルド](#ソースからビルド)できます。
+1. ZIPが手元にない場合は、[ソースからビルド](#ソースからビルド)し、`artifacts\VbaQ-<version>-win.zip` を作成します。
 2. ZIPの入手元を確認し、Windowsの「プロパティ」に「許可する」または「ブロックの解除」が表示される場合は、展開前に適用します。
 3. ZIPをユーザーが管理できるローカルフォルダー（例 `%LOCALAPPDATA%\VbaQ`）に展開し、Excelを終了します。
 4. Excelを使うWindowsユーザーで通常権限のWindows PowerShellを開き、展開先で次を実行します。
@@ -235,9 +235,7 @@ Set-ExecutionPolicy -Scope Process RemoteSigned
 単体テストを実行し、`artifacts\VbaQ-0.1.0-win.zip` を生成します。配布ZIPの作成に
 COM登録や管理者権限は不要です。
 
-GitHubで `v0.1.0` のような `v` + `x.y.z` 形式のReleaseを作成すると、
-[`.github/workflows/release.yml`](.github/workflows/release.yml) が同じZIPを
-Release assetとして追加します。通常のpush / pull requestでは
+push / pull requestでは
 [`.github/workflows/build.yml`](.github/workflows/build.yml) がテスト、
 net48ビルド、型ライブラリ生成、配布ZIP作成を行います。Windowsの標準ユーザーで、
 32ビット・64ビット両方のCOM登録、`VbaQ.Connection` の起動、型ライブラリの

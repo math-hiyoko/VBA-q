@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-VbaQ includes the following third-party binary dependency in release packages.
+VbaQ includes the following third-party binary dependency in the ZIP package built from source.
 
 ## CSharpKDB
 
